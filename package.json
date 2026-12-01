@@ -1,0 +1,28 @@
+{
+  "name": "com.stylovich.lispsm-hdrp",
+  "version": "0.1.0",
+  "displayName": "LiSPSM Shadows for HDRP",
+  "description": "Light Space Perspective Shadow Maps (Wimmer, Scherzer and Purgathofer 2004) for HDRP's main directional light. A custom pass renders a perspective-warped shadow map for each camera, and a small patch to HDRP's shadow code uses it wherever it covers a receiver, with HDRP's cascades elsewhere. After installing, run Tools > LiSPSM > Install HDRP Patch and add GameObject > Volume > LiSPSM Shadows.",
+  "unity": "6000.6",
+  "license": "MIT",
+  "dependencies": {
+    "com.unity.render-pipelines.high-definition": "17.6.0"
+  },
+  "keywords": [
+    "hdrp",
+    "shadows",
+    "shadow-mapping",
+    "lispsm",
+    "perspective-shadow-maps",
+    "directional-light",
+    "custom-pass"
+  ],
+  "author": {
+    "name": "stylovich",
+    "url": "https://github.com/stylovich"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/stylovich/lispsm-hdrp.git"
+  }
+}
