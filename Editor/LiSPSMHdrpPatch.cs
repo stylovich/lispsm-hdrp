@@ -386,6 +386,10 @@ namespace LiSPSM.Editor
         static bool Apply(Status status)
         {
             string include = status.expectedInclude;
+            // An include of a file that is gone (the Assets/LiSPSM prototype deleted before migrating) broke HDRP's
+            // shaders when the editor started, and HDRP stays broken in that session even once they compile again.
+            bool includeWasMissing = status.state == PatchState.IncludeOutdated
+                && !string.IsNullOrEmpty(status.currentInclude) && !File.Exists(status.currentInclude);
             bool ok = Write(status.shadowFilePath, text =>
             {
                 text = s_ReceiverInclude.Replace(text, "");
@@ -405,6 +409,10 @@ namespace LiSPSM.Editor
                 return false;
             }
             Debug.Log("LiSPSM: " + after.message + " HDRP's shaders recompile as they are used.");
+            if (includeWasMissing)
+                Debug.LogWarning("LiSPSM: HDShadow.hlsl included " + status.currentInclude + ", which no longer exists, so "
+                    + "HDRP may have failed to start in this editor session (black views, 'Blitter is already initialized' "
+                    + "errors). Restart the editor if so.");
             return true;
         }
 

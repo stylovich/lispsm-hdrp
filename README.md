@@ -54,7 +54,9 @@ again. It applies only if the new `HDShadow.hlsl` still has the lines written fo
 **Migrating from the `Assets/LiSPSM` prototype.** The package keeps the prototype's assembly names, type names and
 asset GUIDs, so scenes keep their LiSPSM volumes and settings. Delete `Assets/LiSPSM` first (both copies cannot
 compile side by side), then add the package and run **Install HDRP Patch**: it moves the existing include from
-`Assets/LiSPSM/...` to the package. HDRP's shaders report a missing include until then.
+`Assets/LiSPSM/...` to the package. Until then HDRP's shaders cannot find the include, and HDRP may fail to start for
+the rest of that editor session (black Game and Scene views, `Blitter is already initialized` errors): restart the
+editor after the install.
 
 ## How it works
 
