@@ -21,6 +21,15 @@ namespace LiSPSM
         /// where params0.x = 0 makes the receiver return before reading it.
         /// </summary>
         public Vector4 limits;
+        /// <summary>
+        /// _LiSPSM_Pcss0..2 (filter PCSS): x filter radius per meter of blocker height, y largest blocker height (m),
+        /// z minimum filter radius (texels), w max sampling distance (m); x blocker search cone slope, y minimum filter
+        /// cone slope, z clump exponent, w cap of one blocker's height (m); x blocker samples, y filter samples.
+        /// Only read by the receiver when params1.x is the PCSS filter.
+        /// </summary>
+        public Vector4 pcss0;
+        public Vector4 pcss1;
+        public Vector4 pcss2;
     }
 
     /// <summary>

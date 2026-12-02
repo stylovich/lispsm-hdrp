@@ -43,12 +43,20 @@ namespace LiSPSM
         /// <summary>Scene / receiver bounds used to tighten the body B.</summary>
         public Bounds bodyBounds;
         /// <summary>
-        /// Extrude B toward the light out to <see cref="casterBounds"/>. Only needed when casters cannot be drawn with depth clamp (ZClip False):
-        /// it costs depth precision.
+        /// Extrude every point of B toward the light out to <see cref="casterBounds"/> (and no further than
+        /// <see cref="maxExtrusion"/>), so the map's depth range also holds the casters above B. Casters are drawn with
+        /// depth clamp (ZClip False), so this is only needed when their real depth matters (PCSS measures how far above
+        /// a receiver its casters are). It costs depth precision.
         /// </summary>
         public bool extrudeToCasters;
         /// <summary>Bounds of every potential shadow caster (used by <see cref="extrudeToCasters"/>).</summary>
         public Bounds casterBounds;
+        /// <summary>
+        /// Largest distance (meters) a point of B is extruded toward the light. With <see cref="extrudeToCasters"/> the
+        /// extrusion also stops at <see cref="casterBounds"/>; without it every point is extruded by this distance.
+        /// 0 = no limit (<see cref="extrudeToCasters"/> only).
+        /// </summary>
+        public float maxExtrusion;
         /// <summary>Camera near plane distance (meters).</summary>
         public float cameraNear;
         /// <summary>Pseudo near plane (meters, 0 = off): the warp is optimized as if the view started there, which spends fewer texels on the first meters.</summary>
@@ -101,6 +109,12 @@ namespace LiSPSM
         public float zNear, zFar;
         /// <summary>Number of vertices of the body B.</summary>
         public int bodyPointCount;
+        /// <summary>
+        /// Device depth per meter along the light, divided by its value without the extrusion toward the light
+        /// (<see cref="LiSPSMInput.extrudeToCasters"/>, <see cref="LiSPSMInput.maxExtrusion"/>): 1 without extrusion,
+        /// below 1 with it. A constant bias in device depth multiplied by it keeps its size in meters.
+        /// </summary>
+        public float depthScale;
     }
 
     /// <summary>
@@ -145,6 +159,7 @@ namespace LiSPSM
         {
             r = default;
             r.origin = input.eye;
+            r.depthScale = 1f;
             bodyWorld?.Clear();
 
             if (input.frustumCorners == null || input.frustumCorners.Length < 8)
@@ -239,24 +254,61 @@ namespace LiSPSM
             }
             double d = y1 - y0;
 
-            if (input.extrudeToCasters)
+            // Extrusion toward the light: B swept along the light direction. Every added point repeats the x and y of
+            // a point of B, so the lateral fit and w (rows 0, 1 and 3 of the matrix) stay exactly as they are; only the
+            // depth row changes. Sweeping each point by a limited distance costs much less depth range in a warped map
+            // than raising all of B to one height.
+            int bodyFitCount = s_Fit.Count;
+            double z0Body = z0;
+            bool limitedExtrusion = input.maxExtrusion > 0f && !float.IsInfinity(input.maxExtrusion);
+            if (input.extrudeToCasters || limitedExtrusion)
             {
-                // Extrusion toward the light changes only the light depth.
-                Vector3 cmin = input.casterBounds.min, cmax = input.casterBounds.max;
-                double zc = double.MaxValue;
-                for (int i = 0; i < 8; i++)
+                // Light depth of the casters' side closest to the light.
+                double zc = double.NegativeInfinity;
+                if (input.extrudeToCasters)
                 {
-                    var c = new Vec3d((i & 1) != 0 ? cmax.x : cmin.x, (i & 2) != 0 ? cmax.y : cmin.y, (i & 4) != 0 ? cmax.z : cmin.z);
-                    zc = Math.Min(zc, Vec3d.Dot(Z, c - eye));
+                    Vector3 cmin = input.casterBounds.min, cmax = input.casterBounds.max;
+                    zc = double.MaxValue;
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var c = new Vec3d((i & 1) != 0 ? cmax.x : cmin.x, (i & 2) != 0 ? cmax.y : cmin.y, (i & 4) != 0 ? cmax.z : cmin.z);
+                        zc = Math.Min(zc, Vec3d.Dot(Z, c - eye));
+                    }
                 }
-                if (zc < z0)
+                double limit = limitedExtrusion ? input.maxExtrusion : double.PositiveInfinity;
+                for (int i = 0; i < bodyFitCount; i++)
                 {
-                    int count = s_Fit.Count;
-                    for (int i = 0; i < count; i++)
-                        s_Fit.Add(new Vec3d(s_Fit[i].x, s_Fit[i].y, zc));
-                    z0 = zc;
+                    Vec3d q = s_Fit[i];
+                    double ze = Math.Max(zc, q.z - limit);
+                    if (ze < q.z)
+                    {
+                        s_Fit.Add(new Vec3d(q.x, q.y, ze));
+                        z0 = Math.Min(z0, ze);
+                    }
+                }
+                // With both limits the swept body is cut by the casters' plane, and the cut has vertices of its own:
+                // where an edge of the swept top goes from a point above the plane to one below it. The tilted near
+                // plane of a warped map needs them. Every pair is a superset of the edges and stays inside the cut
+                // body (it is convex); x and y stay inside B's.
+                if (input.extrudeToCasters && limitedExtrusion)
+                {
+                    for (int i = 0; i < bodyFitCount; i++)
+                    {
+                        Vec3d a = s_Fit[i];
+                        if (!(a.z - limit > zc))
+                            continue;
+                        for (int j = 0; j < bodyFitCount; j++)
+                        {
+                            Vec3d b = s_Fit[j];
+                            if (!(b.z - limit < zc))
+                                continue;
+                            double t = (a.z - limit - zc) / (a.z - b.z);
+                            s_Fit.Add(new Vec3d(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, zc));
+                        }
+                    }
                 }
             }
+            bool extruded = s_Fit.Count > bodyFitCount;
 
             var R = Mat4d.FromRows(
                 X.x, X.y, X.z, 0,
@@ -287,6 +339,8 @@ namespace LiSPSM
                 r.n = float.PositiveInfinity;
                 r.d = (float)d;
                 mRel = FitBox(x0, x1, y0, y1, z0, z1, g) * R;
+                if (extruded)
+                    r.depthScale = (float)(FitExtent(z0Body, z1) / FitExtent(z0, z1));
             }
             else
             {
@@ -345,16 +399,27 @@ namespace LiSPSM
                 double lx = double.MaxValue, hx = double.MinValue;
                 double ly = double.MaxValue, hy = double.MinValue;
                 double lz = double.MaxValue, hz = double.MinValue;
-                foreach (var q in s_Fit)
+                // Depth range B alone would get (cz as it would be without the extrusion), for depthScale.
+                double czBody = Clamp(0.0, z0Body, z1);
+                double lzBody = double.MaxValue, hzBody = double.MinValue;
+                for (int i = 0; i < s_Fit.Count; i++)
                 {
+                    Vec3d q = s_Fit[i];
                     WT.MulPoint(q, out double px, out double py, out double pz, out double pw);
                     double iw = 1.0 / pw;
                     px *= iw; py *= iw; pz *= iw;
                     lx = Math.Min(lx, px); hx = Math.Max(hx, px);
                     ly = Math.Min(ly, py); hy = Math.Max(hy, py);
                     lz = Math.Min(lz, pz); hz = Math.Max(hz, pz);
+                    if (i < bodyFitCount)
+                    {
+                        double zb = (q.z - czBody) * iw;
+                        lzBody = Math.Min(lzBody, zb); hzBody = Math.Max(hzBody, zb);
+                    }
                 }
                 mRel = FitBox(lx, hx, ly, hy, lz, hz, g) * WT * R;
+                if (extruded)
+                    r.depthScale = (float)(FitExtent(lzBody, hzBody) / FitExtent(lz, hz));
             }
 
             // 7. Every vertex of B must land inside the unit cube.

@@ -142,11 +142,13 @@ package does not restore it: undo the two changes yourself (or delete the embedd
 | N Scale | Multiplies the n computed for the view (see below): > 1 weaker warp (toward uniform), < 1 stronger. It applies to every camera |
 | Pseudo Near | Meters, default 0.3, 0 = off. n is optimized as if the view started at this depth: fewer texels on the first meters, more for the rest. No effect on cameras whose near plane is already farther |
 | Shadow Distance | 0 = HDRP's Max Shadow Distance. Shadows still end where HDRP's last cascade ends, so a larger value only spreads the map over more distance |
-| Filter | Hard, Tent 3x3 / 5x5 / 7x7 (volumetrics always use 1 tap) |
+| Filter | Hard, Tent 3x3 / 5x5 / 7x7, or PCSS: soft shadows whose penumbra widens with the distance to the caster, with the light's PCSS settings (see [PCSS](#pcss)). Volumetrics always use 1 tap |
+| Pcss Angular Diameter / Pcss Max Penumbra | PCSS only, degrees and meters. 0 = the light's Angular Diameter × Radius Scale for Softness, and its Maximum Penumbra Size (what HDRP's own PCSS uses) |
+| Pcss Blocker Samples / Pcss Filter Samples | PCSS only, 1 .. 64. 0 = the light's Blocker Sample Count and Filter Sample Count (24 and 16 by default) |
 | Normal Bias Scale / Slope Bias Scale | Multiply the light's Normal Bias (in local texels) and Slope Scale Depth Bias |
 | Light Bias Texels / Depth Bias | Extra receiver offset toward the light (texels) and constant depth bias |
 | Limit In Meters | On by default. Where LiSPSM texels are longer than the uniform map's (far away, grazing light), the receiver's normal offset and the tent's radius are brought back toward limits in meters instead of growing with the texel, so thin shadows hardly leak and their edges stay close to HDRP's (see below). Where neighbouring texel centres are no farther apart than the uniform map's (near the camera, and everywhere in `Uniform` mode with Auto limits) nothing changes. Off = both scale with the local texel everywhere |
-| Max Normal Offset / Max Filter Radius | Meters, 0 = Auto: the uniform map's own values for the current view and filter (about 7.7 mm, and 2.1 × 2.6 cm for Tent 7×7, in Sponza at 4096). Above its limit the offset drops to the limit, or to what a flat receiver biased along the shading normal needs to stay free of acne with the filter used, whichever is larger (in deferred that normal is the normal map's, see Limitations). Tents are narrowed without seams (exact-area tent) down to 0.75 texel, about as sharp as Hard; Hard keeps its footprint. A value below the offset or radius near the camera limits them there too |
+| Max Normal Offset / Max Filter Radius | Meters, 0 = Auto: the uniform map's own values for the current view and filter (about 7.7 mm, and 2.1 × 2.6 cm for Tent 7×7, in Sponza at 4096). Above its limit the offset drops to the limit, or to what a flat receiver biased along the shading normal needs to stay free of acne with the filter used, whichever is larger (in deferred that normal is the normal map's, see Limitations). Tents are narrowed without seams (exact-area tent) down to 0.75 texel, about as sharp as Hard; Hard keeps its footprint. A value below the offset or radius near the camera limits them there too. With PCSS the radius limit applies to the minimum filter (down to 0.5 texel); penumbrae are sized in meters and are not affected |
 | Margin Texels | Texels left empty on every side of the region the map is fitted to, so filter kernels stay inside the map (default 4) |
 | Debug View | `Texel Checker`: darkens every other block of map texels to show texel density |
 | Checker Texels | Block size of the Texel Checker, in map texels (default 16) |
@@ -186,6 +188,46 @@ not use the map. With the **GPU Resident Drawer** on, or a light in **Shadowmask
 shadowmasks and Shadowmask Mode = Shadowmask), the pass turns itself off with a warning and HDRP's cascades are used
 (Distance Shadowmask works).
 
+### PCSS
+
+`Filter` = `PCSS` gives the LiSPSM map HDRP's directional PCSS (HDRP's High shadow filtering quality): a search for
+casters around the receiver, then a filter whose radius grows with their average height above it, so shadows are
+sharp at contact and soften with distance. It reads the light's own PCSS settings (Angular Diameter × Radius Scale for
+Softness, Maximum Penumbra Size, Maximum Sampling Distance, Minimum Filter Size, Minimum Filter Max Angular Diameter,
+Blocker Search Angular Diameter, Blocker Sampling Clump Exponent and both sample counts), so `Mode` = `Off` and
+`Filter` = `PCSS` look alike with the same light. The pass's four `Pcss` fields override the first two and the counts.
+
+- Kernels are sized in meters in the plane perpendicular to the light, and every tap goes through the warp on its
+  own. A penumbra is therefore as wide in `LiSPSM` mode as in `Uniform` mode or in HDRP's cascades, wherever it falls
+  in the map. Caster heights are measured in meters from the stored depth.
+- The filter's radius is HDRP's: 2 tan(angular diameter / 2) × 0.9 × the average caster height, at most Maximum
+  Penumbra Size. Its minimum is the light's Minimum Filter Size, in texels of the LiSPSM map (with Limit In Meters it
+  is narrowed where texels are long, like the tents).
+- The map's depth range is extended toward the light by the largest caster height that matters (Maximum Penumbra Size
+  / (0.9 × 2 tan(angular diameter / 2)), about 71 m with the light's defaults of 0.56 m and 0.5°), no further than
+  256 m (which limits the penumbra to 1.97 m for a 0.5° light). Casters above that are clamped to the end of the range
+  and give the largest penumbra. `Depth Bias` is rescaled so that it keeps its size in meters. The other filters keep the tight range.
+- The blocker search looks no higher above a receiver than the top of the scene bounds, as HDRP's search ends at its
+  cascade's near plane, which is fitted to the casters. A wider search mixes far blockers into the average of nearby
+  ones: in Sponza, the plants in the vases lost most of their own shadows without this limit.
+- The kernels are rotated per pixel, and per frame when the camera's temporal anti-aliasing advances its frame index.
+  With TAA the grain averages out; without it the grain is fixed, and 32 to 64 filter samples hide it.
+- Per pixel, with the light's defaults: 24 point lookups and 16 bilinear compares (Tent 7×7: 16 bilinear compares),
+  24 + 4 where the search finds no caster. HDRP's own PCSS takes 24 + 16. Volumetric fog keeps 1 compare.
+
+Measured in Sponza with HDRP's shadow-only debug view (Shadow Debug Mode = Single Shadow), 1280×720, light's defaults:
+
+- Penumbra of the roof's edge on the atrium floor, seen from above: 13.8 pixels between 10 % and 90 % with HDRP's
+  PCSS, with `LiSPSM` + PCSS and with `Uniform` + PCSS (the three profiles within 5 levels of each other); 1.1 pixels
+  with Tent 7×7.
+- Camera_4, pixels more than 15 levels away from HDRP's PCSS, out of 921,600: 10,954 with `LiSPSM` + PCSS and 8,576
+  with `Uniform` + PCSS, against 13,081 / 12,584 with `LiSPSM` + Tent 7×7 / Hard and 11,522 with `Uniform` + Tent 7×7.
+  They lie along shadow edges, where the LiSPSM map and the cascades place the edge differently. Pixels lit with PCSS
+  where HDRP's are dark (below 16 against above 128): 345 with `LiSPSM`, 94 with `Uniform`.
+- Camera_7 (TAA): 10,968 pixels with `LiSPSM` + PCSS, 15,032 with `LiSPSM` + Tent 7×7.
+- Whole frame (CPU and GPU, `Camera.Render`, 1920×1080, best of three batches): `LiSPSM` + Hard 8.6 ms, Tent 7×7
+  9.7 ms, PCSS 10.3 ms; `Off` (HDRP's cascades with its PCSS) 13.9 ms.
+
 ## Checks and measurements
 
 - **Tools > LiSPSM > Run Math Self-Test** (`Editor/LiSPSMSelfTest.cs`): 2000 random cameras and lights per falloff.
@@ -193,7 +235,9 @@ shadowmasks and Shadowmask Mode = Shadowmask), the pass turns itself off with a 
   and the matrix must stay finite. Plus the γ = 90° reference (n = z₀ + √(z₀·z₁)), light in front of / behind the
   camera, continuity of the Lloyd falloff over γ, a view parallel to the light, and sweeps where the view direction
   passes within 3° of the light direction (radial and tangential, 0.01° steps): n and the warp axis must change
-  gradually there.
+  gradually there. With the depth range extended toward the light (PCSS), x, y and w must not change, B and the
+  space above it up to the extension must stay in the unit cube, and the height of a caster above a receiver must
+  come back from depth the way the receiver shader computes it.
   Texel density near the camera along the warp axis is about 2.9× (Lloyd) and 3.1× (Authors2006) the uniform
   map's (mean over the random cases).
 - Sponza, Camera_4 view, 1600×900, RTX 5070 (GPU profiler markers, median of 40 frames):
@@ -244,8 +288,13 @@ shadowmasks and Shadowmask Mode = Shadowmask), the pass turns itself off with a 
 - Renderers with Cast Shadows = Off are still drawn into the map (the renderer list cannot filter on it);
   Shadows Only renderers are not (camera culling skips them).
 - Ray-traced effects keep using HDRP's cascades (`LISPSM_AVAILABLE` is 0 in ray tracing shaders).
-- PCSS is not implemented: the LiSPSM map is filtered with PCF tents, so penumbrae differ from HDRP's
-  High (PCSS) quality.
+- PCSS: where a LiSPSM texel is longer than the penumbra (far from the camera, grazing light) the minimum filter
+  takes over and the edge follows the texel staircase, as with the tents. Kernel taps that fall outside the map are
+  dropped, so a penumbra is cut short within its own width of the map's border. Casters higher above a receiver than
+  the extended depth range are clamped to its end. Like HDRP's PCSS it averages one depth layer, so a low caster
+  under a much higher one gets a penumbra between both, and a receiver that curves toward the light inside a large
+  kernel can darken itself a little (a flat receiver cannot). Without temporal anti-aliasing the penumbra's grain is
+  fixed on screen.
 - Single map, no temporal stabilization: the warp changes with the camera, so edges can shimmer while moving.
   Within about 2.3° of the light direction (sin γ < 0.04) the warp fades out, and below 1.15° the map is uniform.
   Its orientation still follows the view direction around the light direction, so it turns quickly there (panning

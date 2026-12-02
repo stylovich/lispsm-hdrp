@@ -26,6 +26,10 @@
 // everywhere in Uniform mode with the automatic limits), the result is exactly the one without limits. Toward the sides
 // of a LiSPSM map texels are sheared: their centre spacing can exceed the reference where the texel itself is smaller,
 // and the tent is narrowed slightly there.
+//
+// PCSS (filter 4) follows HDRP's directional PCSS (HDShadowSampling.hlsl, SampleShadow_PCSS_Directional) with the
+// light's own settings, but works in meters instead of shadow-map units: a LiSPSM texel has no fixed size, and a plane
+// perpendicular to the light is not a surface of constant depth in a warped map. See LiSPSM_SamplePCSS.
 
 #if defined(SHADER_STAGE_RAY_TRACING)
     #define LISPSM_AVAILABLE 0
@@ -43,14 +47,26 @@ CBUFFER_START(LiSPSMReceiver)
     float4x4 _LiSPSM_WorldToShadow;
     // x: enabled (0/1), y: normal bias (shadow texels), z: depth bias (device depth), w: guard band (texels)
     float4 _LiSPSM_Params;
-    // x: filter (0 hard, 1 tent 3x3, 2 tent 5x5, 3 tent 7x7), y: bias toward the light (texels), z: debug view (1 = texel checker), w: checker size (texels)
+    // x: filter (0 hard, 1 tent 3x3, 2 tent 5x5, 3 tent 7x7, 4 PCSS), y: bias toward the light (texels), z: debug view (1 = texel checker), w: checker size (texels)
     float4 _LiSPSM_Params2;
     // 1 / width, 1 / height, width, height
     float4 _LiSPSM_ShadowMapSize;
     // Limit In Meters. x: normal offset limit (meters), y: slope factor of the casters' raster bias (5 x slopeBias x
     // slopeBiasScale, the value given to SetGlobalDepthBias), z, w: tent radius limit along the map's u and v axes
-    // (meters, measured perpendicular to the light). 1e9 in x, z and w: no limit.
+    // (meters, measured perpendicular to the light). 1e9 in x, z and w: no limit. With PCSS, z and w limit the radius
+    // of its minimum filter instead.
     float4 _LiSPSM_Limits;
+    // PCSS. x: filter radius per meter of blocker height = 2 tan(angular diameter / 2) (HDRP uses the penumbra's full
+    // width as the radius), y: largest blocker height that widens the penumbra (meters) = max penumbra / x, z: minimum
+    // filter radius (texels), w: max sampling distance (meters): the most the cone may lift a filter tap.
+    float4 _LiSPSM_Pcss0;
+    // PCSS. x: blocker search cone, meters of height per meter of lateral distance = 1 / (2 tan(blocker search angular
+    // diameter / 2)), y: the same for the minimum filter's cone, z: clump exponent of the blocker search (0.5 x the
+    // light's), w: cap of one blocker's height (meters) = _LiSPSM_Pcss0.y / 0.9.
+    float4 _LiSPSM_Pcss1;
+    // PCSS. x: blocker search samples, y: filter samples (1 to 64 each), z: height of the top of the scene bounds
+    // along the direction to the light, in camera-relative space (dot(L, positionRWS) at the top), w: 1 if z is set.
+    float4 _LiSPSM_Pcss2;
 CBUFFER_END
 
 // Narrowest tent (half-width in texels) the radius limit may ask for. 0.75: its footprint (std 0.42 texel including the
@@ -59,6 +75,29 @@ CBUFFER_END
 // A floor of 1.5 (HDRP's 3x3 tent) softens the staircase but lets the tent lighten thin shadows again where texels are
 // very long (measured on Sponza's cornices with Pseudo Near 0: strip luminance 126 against 118 and HDRP's 115).
 #define LISPSM_MIN_TENT_HALF_WIDTH 0.75
+
+// _LiSPSM_Params2.x of the PCSS filter (LiSPSMFilter.PCSS).
+#define LISPSM_FILTER_PCSS 4
+// PCSS is left out where HDRP asks for its cheapest directional filter (volumetric lighting: many samples per pixel).
+#if defined(DIRECTIONAL_SHADOW_ULTRA_LOW)
+    #define LISPSM_PCSS_AVAILABLE 0
+#else
+    #define LISPSM_PCSS_AVAILABLE 1
+#endif
+// HDRP's constants: the penumbra is sized for 0.9 x the average blocker height, and the cone lifts a filter tap by at
+// most 25 % of that height.
+#define LISPSM_PCSS_PENUMBRA_SCALE 0.9
+#define LISPSM_PCSS_MAX_LIFT_FRACTION 0.25
+// Narrowest minimum filter (radius in texels) the radius limit may ask for. A disk of 0.5 texel read with bilinear
+// compares has about the footprint of the narrowest tent (std 0.48 texel against 0.42).
+#define LISPSM_PCSS_MIN_RADIUS 0.5
+// Radius, in minimum-filter radii, of the four compares returned when the blocker search finds nothing.
+#define LISPSM_PCSS_PROBE_RADIUS 0.7
+// The receiver's own plane raises a filter tap's reference by at most this fraction of the blocker height the penumbra
+// was sized for. Without a cap, a shading normal almost perpendicular to the light (a few pixels of any normal-mapped
+// wall) puts that plane above the blockers on one side of the kernel and lets light into deep shadow; with it, a flat
+// receiver still cannot shadow itself up to about 89 degrees from the light under the sun's penumbrae.
+#define LISPSM_PCSS_MAX_PLANE_FRACTION 0.5
 
 // World-space size of one shadow texel at a receiver, measured perpendicular to the light.
 // Derived from the Jacobian of the projective map: d(ndc.x)/dp = (M[0].xyz - ndc.x M[3].xyz) / w.
@@ -184,6 +223,293 @@ float LiSPSM_SampleTent(int n, float2 texelPos, float2 a, float z)
     return shadow;
 }
 
+#if LISPSM_PCSS_AVAILABLE
+
+// LiSPSM_PlanarNormalOffset for PCSS's minimum filter: a disk of radius.x texels along u and radius.y along v read
+// with bilinear compares (one more texel along each axis). The worst tap of the disk is length(radius a) texel slopes
+// away instead of the box's radius.x a.x + radius.y a.y.
+float LiSPSM_PlanarNormalOffsetDisk(float4x4 m, float4 clip, float3 n, float3 L, float3 eu, float3 ev, float2 radius, float slopeFactor)
+{
+    float3 gz = m[2].xyz - (clip.z / clip.w) * m[3].xyz;
+    float gzL = dot(gz, L);
+    float3 gdn = gz / (abs(gzL) > 1e-30 ? gzL : 1e-30);
+    float c = dot(n, L);
+    float2 a = abs(float2(dot(n, eu) - c * dot(gdn, eu), dot(n, ev) - c * dot(gdn, ev)));
+    float need = length(radius * a) + a.x + a.y - slopeFactor * max(a.x, a.y);
+    float k = dot(m[3].xyz, n) / clip.w;
+    return need > 0.0 ? need / max(1.0 - need * k, 0.5) : need;
+}
+
+// Pixel the camera-relative position projects to (integer coordinates, like HDRP's posInput.positionSS), for the
+// per-pixel rotation of the PCSS kernels: HDShadow.hlsl does not pass positionSS on. UNITY_MATRIX_VP is the matrix
+// positions were rasterized with (forward) or rebuilt from depth with (deferred), jitter included, so pixel centres
+// come back at x.5 and floor() recovers the pixel. Positions that are not on the pixel's view ray only need a finite,
+// repeatable value.
+float2 LiSPSM_PixelCoord(float3 positionRWS)
+{
+#if (SHADEROPTIONS_CAMERA_RELATIVE_RENDERING != 0) && defined(USING_STEREO_MATRICES)
+    // The light loop shades XR single-pass views relative to the combined centre view.
+    positionRWS -= _WorldSpaceCameraPosViewOffset;
+#endif
+    float4 cs = mul(UNITY_MATRIX_VP, float4(positionRWS, 1.0));
+    float2 ndc = cs.xy / (abs(cs.w) > 1e-6 ? cs.w : 1e-6);
+#if UNITY_UV_STARTS_AT_TOP
+    ndc.y = -ndc.y;
+#endif
+    return floor(clamp((ndc * 0.5 + 0.5) * _ScreenSize.xy, -16384.0, 16384.0));
+}
+
+// PCSS kernels live in the plane through the biased receiver perpendicular to the light, spanned by the orthonormal
+// a (along the map's u axis: eu is perpendicular to L) and b = L x a. The texel steps eu, ev are not orthogonal toward
+// the sides of a LiSPSM map, so a disk drawn along them would be sheared.
+struct LiSPSMKernel
+{
+    float4 clipC;   // clip position of the kernel's centre (the biased receiver)
+    float4 clipA;   // clip displacement per meter along a
+    float4 clipB;   // clip displacement per meter along b
+    float4 minToS;  // minimum filter: the point (x, y) of its unit disk lies at (dot(minToS.xy, (x, y)), dot(minToS.zw, (x, y))) meters along a, b
+    float4 sToMin;  // inverse of minToS, rows in xy and zw
+    float3 nab;     // normal of the receiver's plane along a, b and L (L itself when there is no usable normal)
+    float gzL;      // clip z gained per meter toward the light (positive with reversed Z, negative otherwise)
+    float invGzL;
+    float biasZ;    // constant depth bias (device depth), signed toward the light
+    float guard;    // taps are kept while |ndc| < guard
+};
+
+// minR: radius of the minimum filter in texels along u and v. It is the image of a texel-space disk, so in meters it
+// is an ellipse with conjugate radii minR.x eu and minR.y ev.
+LiSPSMKernel LiSPSM_MakeKernel(float4x4 m, float4 clipC, float3 n, float3 L, float3 eu, float3 ev, float2 minR, float depthBias, float guard)
+{
+    LiSPSMKernel k;
+    float3 a = eu * rsqrt(max(dot(eu, eu), 1e-30));
+    float3 b = cross(L, a);
+    k.clipC = clipC;
+    k.clipA = mul(m, float4(a, 0.0));
+    k.clipB = mul(m, float4(b, 0.0));
+    float2 ea = float2(dot(eu, a), dot(ev, a)) * minR;
+    float2 eb = float2(dot(eu, b), dot(ev, b)) * minR;
+    k.minToS = float4(ea, eb);
+    float det = ea.x * eb.y - ea.y * eb.x; // +-|eu x ev| minR.x minR.y: non-zero for any valid map
+    det = abs(det) > 1e-30 ? det : 1e-30;
+    k.sToMin = float4(eb.y, -ea.y, -eb.x, ea.x) / det;
+    // A missing normal or one that faces away from the light gives no plane to stay above: the kernel's own plane.
+    float nL = dot(n, L);
+    k.nab = (dot(n, n) > 0.25 && nL > 0.0) ? float3(dot(n, a), dot(n, b), nL) : float3(0.0, 0.0, 1.0);
+    // Rows 0, 1 and 3 of the map have no component along L and m[2].xyz = gzL L + B m[3].xyz: a point moved t meters
+    // toward the light keeps its uv and w, and its clip z grows by t gzL. gzL carries the depth convention.
+    float gzL = dot(m[2].xyz, L);
+    k.gzL = abs(gzL) > 1e-30 ? gzL : 1e-30;
+    k.invGzL = 1.0 / k.gzL;
+#if SHADOW_USE_DEPTH_BIAS == 1
+    k.biasZ = k.gzL > 0.0 ? depthBias : -depthBias;
+#else
+    k.biasZ = 0.0;
+#endif
+    k.guard = guard;
+    return k;
+}
+
+// Symmetric 2x2 matrix (xx, xy, yy) that maps the unit disk to kernel offsets in meters along a, b:
+// K = max(R I, sqrt(E E^T)), E = minToS, the maximum taken on their common principal axes. It is the disk of radius R
+// meters where that covers the minimum filter in every direction, the minimum filter's ellipse where R is smaller, and
+// the larger of the two along each principal axis in between: HDRP's max(filter radius, minimum filter radius) for
+// texels that are neither square nor orthogonal. K xi is never farther than the minimum filter's radius from R xi.
+float3 LiSPSM_KernelMatrix(LiSPSMKernel k, float R)
+{
+    float4 e = k.minToS;
+    float g11 = dot(e.xy, e.xy);
+    float g12 = dot(e.xy, e.zw);
+    float g22 = dot(e.zw, e.zw);
+    float det = abs(e.x * e.w - e.y * e.z);
+    // sqrt(G) = (G + sqrt(det G) I) / sqrt(tr G + 2 sqrt(det G)) for G = E E^T, and sqrt(det G) = |det E|.
+    float t = rsqrt(max(g11 + g22 + 2.0 * det, 1e-30));
+    float3 A = float3((g11 + det) * t - R, g12 * t, (g22 + det) * t - R); // sqrt(G) - R I
+    // Positive part of A: l1 P + l2 (I - P), P the projector on the eigenvector of its larger eigenvalue.
+    float h = 0.5 * (A.x + A.z);
+    float dA = A.x - A.z;
+    float q = sqrt(0.25 * dA * dA + A.y * A.y);
+    float l1 = max(h + q, 0.0);
+    float l2 = max(h - q, 0.0);
+    float3 P = float3(1.0, 0.0, 1.0);
+    if (q > 1e-5 * (abs(h) + R))
+        P = float3(A.x - (h - q), A.y, A.z - (h - q)) / (2.0 * q);
+    return float3(R + l1 * P.x + l2 * (1.0 - P.x), (l1 - l2) * P.y, R + l1 * P.z + l2 * (1.0 - P.z));
+}
+
+float2 LiSPSM_KernelOffset(float3 K, float2 xi)
+{
+    return float2(K.x * xi.x + K.y * xi.y, K.y * xi.x + K.z * xi.y);
+}
+
+// Clip position of the kernel point s meters along a, b from the centre. Exact: the map is linear in homogeneous
+// coordinates.
+float4 LiSPSM_KernelClip(LiSPSMKernel k, float2 s)
+{
+    return k.clipC + s.x * k.clipA + s.y * k.clipB;
+}
+
+// uv of a kernel point. False for a tap to discard: outside the map, or at or behind the warp's projection centre
+// (w <= 0, possible where a kernel is wider than the smallest w of the map; its uv would be mirrored back into the
+// map). Written so that a NaN fails.
+bool LiSPSM_KernelUV(LiSPSMKernel k, float4 c, out float2 uv)
+{
+    uv = c.xy / max(c.w, 1e-6) * 0.5 + 0.5;
+    return c.w > 1e-6 && all(abs(c.xy) < k.guard * c.w);
+}
+
+// One bilinear compare at the kernel point c (s meters from the centre, at uv) against the device depth dRef, raised
+// where needed to the receiver's own plane: that plane stands -dot(nab.xy, s) / nab.z meters above the kernel's plane
+// at s, and a reference below it would let a flat receiver shadow itself where it is tilted more steeply than the cone.
+// The plane is the shading normal's (the normal map's in deferred): it only ever raises the reference, and by at most
+// maxPlaneHeight meters.
+float LiSPSM_KernelCompare(LiSPSMKernel k, float4 c, float2 s, float2 uv, float dRef, float maxPlaneHeight)
+{
+    float floorHeight = min(-dot(k.nab.xy, s) / max(k.nab.z, 1e-4), maxPlaneHeight);
+    float refHeight = (dRef * c.w - c.z) * k.invGzL; // of dRef above the kernel's plane at this tap
+    float d = refHeight < floorHeight ? (c.z + floorHeight * k.gzL) / c.w : dRef;
+    // Saturated: the kernel's plane can leave the map's depth range at a tap (a perpendicular plane is not a surface of
+    // constant depth), where a reference beyond the far plane would read cleared texels as blockers.
+    return SAMPLE_TEXTURE2D_SHADOW(_LiSPSM_ShadowMap, s_linear_clamp_compare_sampler, float3(uv, saturate(d + k.biasZ))).x;
+}
+
+// Percentage-closer soft shadows, HDRP's directional algorithm in meters:
+// 1) Blocker search over the disk the light's cone reaches at the largest blocker height. A texel blocks when it rises
+//    above a cone standing on the receiver (which keeps the receiver's own surface out); blocker heights above the
+//    kernel's plane are averaged.
+// 2) The penumbra radius is that height times the light's angular size.
+// 3) The filter averages compares over a disk of that radius, each tap's reference lifted along the same kind of cone.
+// Differences from HDRP's code, all needed by a map whose texels vary in size and shape:
+// - Offsets are meters in the plane perpendicular to the light, and every tap is projected exactly; the reference of a
+//   tap is the kernel's plane at that tap, not the receiver's depth.
+// - Heights in meters are averaged, not depths: with the warp the two differ unless the blockers are symmetric.
+//   Each height is capped (_LiSPSM_Pcss1.w), so the result does not depend on where the map's near plane clamps high
+//   casters (LiSPSMMath extends the depth range by that cap above the visible body when the filter is PCSS).
+// - The minimum filter is a disk in texels, an ellipse in meters (LiSPSM_KernelMatrix). A tap it pushes outside the
+//   penumbra disk keeps the reference of its place in the penumbra disk, so the minimum filter stays a blur in map
+//   space like the tents', covered by the casters' slope bias and the receiver's normal offset.
+// - Blockers and references never go below the receiver's own plane (LiSPSM_KernelCompare).
+// - When the search finds no blocker, four compares over the minimum filter are returned instead of "lit": the cone
+//   hides low blockers a few texels away, which would otherwise cut the minimum filter's blur off along shadow edges
+//   at contact.
+float LiSPSM_SamplePCSS(float4x4 m, float4 clipBiased, float3 positionRWS, float3 normalWS, float3 L, float3 eu, float3 ev, float2 minR, float depthBias, float guard)
+{
+    float tanLight = _LiSPSM_Pcss0.x;
+    float hMax = _LiSPSM_Pcss0.y;
+    float maxLiftMeters = _LiSPSM_Pcss0.w;
+    float blockerCot = _LiSPSM_Pcss1.x;
+    float minCot = _LiSPSM_Pcss1.y;
+    float clump = _LiSPSM_Pcss1.z;
+    float hCap = _LiSPSM_Pcss1.w;
+    int blockerCount = (int)_LiSPSM_Pcss2.x;
+    int filterCount = (int)_LiSPSM_Pcss2.y;
+
+    LiSPSMKernel k = LiSPSM_MakeKernel(m, clipBiased, normalWS, L, eu, ev, minR, depthBias, guard);
+
+    // Per-pixel rotation of the kernels, a new one every frame while HDRP jitters the camera (TAA, DLSS, FSR2, STP).
+    float jitterAngle = InterleavedGradientNoise(LiSPSM_PixelCoord(positionRWS), (int)_TaaFrameInfo.z) * 2.0 * PI;
+    float2 jitter = float2(sin(jitterAngle), cos(jitterAngle));
+
+    // 1) Blocker search. Its disk is the light cone's at the largest blocker height, or at the map's near plane where
+    // that is lower (casters above it are stored at the near plane), or at the top of the scene bounds: HDRP's search
+    // ends at its cascade's near plane, which is fitted to the casters, and a wider disk mixes far blockers into the
+    // average of nearby ones (foliage loses its own shadows).
+    float hNear = ((1.0 - UNITY_RAW_FAR_CLIP_VALUE) * k.clipC.w - k.clipC.z) * k.invGzL;
+    if (_LiSPSM_Pcss2.w > 0.5)
+        hNear = min(hNear, _LiSPSM_Pcss2.z - dot(L, positionRWS));
+    float3 Ks = LiSPSM_KernelMatrix(k, max(min(hNear, hMax), 0.0) * tanLight);
+    float invBlockerCount = rcp((float)blockerCount);
+    float heightSum = 0.0;
+    float blockers = 0.0;
+    UNITY_LOOP
+    for (int i = 0; i < blockerCount && i < DISK_SAMPLE_COUNT; ++i)
+    {
+        // Denser toward the centre; tap 0 is the centre itself.
+        float rho;
+        float2 xi = ComputeFibonacciSpiralDiskSampleClumped_Directional(i, invBlockerCount, clump, rho);
+        xi = float2(xi.x * jitter.y + xi.y * jitter.x, xi.x * -jitter.x + xi.y * jitter.y);
+        float2 s = LiSPSM_KernelOffset(Ks, xi);
+        float4 c = LiSPSM_KernelClip(k, s);
+        float2 uv;
+        if (LiSPSM_KernelUV(k, c, uv))
+        {
+            // The texel under the tap, read without a sampler (HDRP's search uses s_point_clamp_sampler, one more
+            // sampler in every shader that has none yet).
+            float stored = LOAD_TEXTURE2D(_LiSPSM_ShadowMap, int2(uv * _LiSPSM_ShadowMapSize.zw)).x;
+            // Height of the stored surface above the kernel's plane, meters toward the light.
+            float h = ((stored - k.biasZ) * c.w - c.z) * k.invGzL;
+            // The cone over the tap's real lateral distance; the minimum filter's cone inside its footprint, like HDRP.
+            float2 q = float2(dot(k.sToMin.xy, s), dot(k.sToMin.zw, s));
+            float cone = length(s) * (dot(q, q) < 1.0 ? minCot : blockerCot);
+            // Not the far plane's value (an empty texel, or geometry clamped there: below every receiver of the map),
+            // above the cone and above the receiver's own plane.
+            if (stored != UNITY_RAW_FAR_CLIP_VALUE && h > cone && dot(k.nab.xy, s) + h * k.nab.z > 0.0)
+            {
+                heightSum += min(h, hCap);
+                blockers += 1.0;
+            }
+        }
+    }
+
+    float lit = 0.0;
+    float taps = 0.0;
+    // A real branch: pixels without blockers skip the filter loop.
+    UNITY_BRANCH
+    if (blockers > 0.0)
+    {
+        // 2) Penumbra.
+        float hPenumbra = min(LISPSM_PCSS_PENUMBRA_SCALE * heightSum / blockers, hMax);
+        float Rf = hPenumbra * tanLight;
+        float maxLift = min(maxLiftMeters, LISPSM_PCSS_MAX_LIFT_FRACTION * hPenumbra);
+        float3 Kf = LiSPSM_KernelMatrix(k, Rf);
+
+        // 3) Filter: uniform over the disk, no tap at the centre.
+        float invFilterCount = rcp((float)filterCount);
+        UNITY_LOOP
+        for (int j = 0; j < filterCount && j < DISK_SAMPLE_COUNT; ++j)
+        {
+            float rho;
+            float2 xi = ComputeFibonacciSpiralDiskSampleUniform_Directional(j, invFilterCount, 0.5 * invFilterCount, rho);
+            xi = float2(xi.x * jitter.y + xi.y * jitter.x, xi.x * -jitter.x + xi.y * jitter.y);
+            float2 s = LiSPSM_KernelOffset(Kf, xi);
+            float4 c = LiSPSM_KernelClip(k, s);
+            // The reference: the kernel's plane at the tap's place in the penumbra disk (Rf xi; s itself unless the
+            // minimum filter moved the tap), lifted along the cone.
+            float2 zw = k.clipC.zw + (Rf * xi.x) * k.clipA.zw + (Rf * xi.y) * k.clipB.zw;
+            float2 uv;
+            if (LiSPSM_KernelUV(k, c, uv) && zw.y > 1e-6)
+            {
+                float lift = min(Rf * rho * minCot, maxLift);
+                lit += LiSPSM_KernelCompare(k, c, s, uv, (zw.x + lift * k.gzL) / zw.y, LISPSM_PCSS_MAX_PLANE_FRACTION * hPenumbra);
+                taps += 1.0;
+            }
+        }
+    }
+    else
+    {
+        // No blocker: four compares on a rotated square inside the minimum filter, against the receiver's depth.
+        float dCentre = k.clipC.z / k.clipC.w;
+        UNITY_UNROLL
+        for (int p = 0; p < 4; ++p)
+        {
+            float2 xi = float2((p & 1) != 0 ? 1.0 : -1.0, (p & 2) != 0 ? 1.0 : -1.0) * (0.70710678 * LISPSM_PCSS_PROBE_RADIUS);
+            xi = float2(xi.x * jitter.y + xi.y * jitter.x, xi.x * -jitter.x + xi.y * jitter.y);
+            float2 s = float2(dot(k.minToS.xy, xi), dot(k.minToS.zw, xi));
+            float4 c = LiSPSM_KernelClip(k, s);
+            float2 uv;
+            if (LiSPSM_KernelUV(k, c, uv))
+            {
+                // The plane may raise the reference as far as the search's cone: nothing was found above that.
+                lit += LiSPSM_KernelCompare(k, c, s, uv, dCentre, length(s) * minCot);
+                taps += 1.0;
+            }
+        }
+    }
+    // Every tap outside the map: lit.
+    return taps > 0.0 ? lit / taps : 1.0;
+}
+
+#endif // LISPSM_PCSS_AVAILABLE
+
 // Returns true when the receiver is covered by the LiSPSM map; shadow is then 1 (lit) .. 0 (shadowed).
 // positionRWS: camera-relative world position. normalWS: the normal HDRP biases shadows along (geometric normal in
 // forward, the normal map's normal in deferred), turned toward the light by HDRP except in volumetrics. L: unit vector
@@ -205,6 +531,11 @@ bool LiSPSM_TryGetDirectionalShadow(float3 positionRWS, float3 normalWS, float3 
 #else
     int filter = (int)_LiSPSM_Params2.x;
 #endif
+#if LISPSM_PCSS_AVAILABLE
+    bool pcss = filter >= LISPSM_FILTER_PCSS;
+#else
+    bool pcss = false;
+#endif
     // Half-width of HDRP's tent in texels: 1.5, 2.5, 3.5 for 3x3, 5x5, 7x7.
     float fullHalfWidth = min(filter, 3) + 0.5;
 
@@ -217,8 +548,13 @@ bool LiSPSM_TryGetDirectionalShadow(float3 positionRWS, float3 normalWS, float3 
     float3 eu, ev;
     LiSPSM_TexelSteps(m, clip, L, eu, ev);
     float2 halfWidth = fullHalfWidth;
-    if (filter > 0)
+    if (filter > 0 && !pcss)
         halfWidth = clamp(_LiSPSM_Limits.zw / max(float2(length(eu), length(ev)), 1e-9), LISPSM_MIN_TENT_HALF_WIDTH, fullHalfWidth);
+#if LISPSM_PCSS_AVAILABLE
+    // PCSS: the radius limit narrows the minimum filter, whose radius in texels would otherwise exceed any penumbra
+    // where texels are long. The penumbra itself is in meters and needs no limit.
+    float2 pcssMinRadius = clamp(_LiSPSM_Limits.zw / max(float2(length(eu), length(ev)), 1e-9), LISPSM_PCSS_MIN_RADIUS, max(_LiSPSM_Pcss0.z, LISPSM_PCSS_MIN_RADIUS));
+#endif
 
     // Limit In Meters, normal offset: a normal offset d slides the lookup by about d x tan(angle to the light) along the
     // surface, which shifts and lights thin shadows where it grows with long texels. Above the limit it drops to the
@@ -236,6 +572,11 @@ bool LiSPSM_TryGetDirectionalShadow(float3 positionRWS, float3 normalWS, float3 
         // Reach of the footprint in texels: a + 0.5 for a tent of half-width a, 1 for one bilinear compare.
         float2 reach = filter > 0 ? halfWidth + 0.5 : 1.0;
         float need = LiSPSM_PlanarNormalOffset(m, clip, normalWS, L, eu, ev, reach, _LiSPSM_Limits.y);
+#if LISPSM_PCSS_AVAILABLE
+        // PCSS: only the minimum filter is a blur in map space (the penumbra's taps are lifted along a cone instead).
+        if (pcss)
+            need = LiSPSM_PlanarNormalOffsetDisk(m, clip, normalWS, L, eu, ev, pcssMinRadius, _LiSPSM_Limits.y);
+#endif
         normalOffset = min(normalOffset, max(need, _LiSPSM_Limits.x));
 #endif
     }
@@ -253,6 +594,14 @@ bool LiSPSM_TryGetDirectionalShadow(float3 positionRWS, float3 normalWS, float3 
     float3 tc = float3(coord.xy * 0.5 + 0.5, coord.z);
     float depthBias = _LiSPSM_Params.z;
 
+#if LISPSM_PCSS_AVAILABLE
+    UNITY_BRANCH
+    if (pcss)
+    {
+        shadow = LiSPSM_SamplePCSS(m, clipBiased, positionRWS, normalWS, L, eu, ev, pcssMinRadius, depthBias, guard);
+    }
+    else
+#endif
     UNITY_BRANCH
     if (filter > 0 && any(halfWidth < fullHalfWidth))
     {

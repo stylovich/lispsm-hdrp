@@ -38,6 +38,9 @@ namespace LiSPSM.Editor
 
             var rnd = new System.Random(42);
             float R(float a, float b) => a + (float)rnd.NextDouble() * (b - a);
+            // Its own sequence, so the extrusion checks leave the random cameras and lights as they were.
+            var rndExt = new System.Random(7);
+            float RExt(float a, float b) => a + (float)rndExt.NextDouble() * (b - a);
             Vector3 RandomDir()
             {
                 var v = new Vector3(R(-1, 1), R(-1, 1), R(-1, 1));
@@ -49,6 +52,8 @@ namespace LiSPSM.Editor
             foreach (var falloff in new[] { LiSPSMFalloff.Lloyd, LiSPSMFalloff.Authors2006 })
             {
                 int valid = 0, atMax = 0, insideFails = 0, rayFails = 0, depthFails = 0, nanFails = 0, gainCount = 0, texelFails = 0;
+                int extValid = 0, extInvalid = 0, extRowFails = 0, extInsideFails = 0, extHeightFails = 0, extScaleFails = 0;
+                float worstHeight = 0, minDepthScale = 1;
                 double gainSum = 0, worstTexel = 0;
                 float worstRay = 0;
                 for (int k = 0; k < 2000; k++)
@@ -89,6 +94,71 @@ namespace LiSPSM.Editor
                             depthFails++;
                     }
 
+                    // Depth range extended toward the light (PCSS), in both modes: x, y and w as without it, B and what is
+                    // above it up to the extrusion inside the unit cube, heights above a receiver recovered from depth
+                    // the way the receiver shader does, and depthScale = ratio of the depth slopes along the light.
+                    {
+                        var plainInput = input;
+                        if (k % 4 == 3)
+                            plainInput.mode = LiSPSMWarpMode.Uniform;
+                        var rp = r;
+                        if (k % 4 == 3)
+                            LiSPSMMath.Compute(plainInput, ref rp, null);
+                        var extInput = plainInput;
+                        extInput.maxExtrusion = RExt(2f, 90f);
+                        extInput.extrudeToCasters = k % 3 == 0;
+                        extInput.casterBounds = scene;
+                        var re = new LiSPSMResult();
+                        LiSPSMMath.Compute(extInput, ref re, null);
+                        if (!rp.valid || !re.valid)
+                        {
+                            extInvalid++;
+                        }
+                        else
+                        {
+                            extValid++;
+                            var mp = rp.worldToShadow;
+                            var me = re.worldToShadow;
+                            foreach (int row in new[] { 0, 1, 3 })
+                                for (int j = 0; j < 4; j++)
+                                    if (Mathf.Abs(me[row, j] - mp[row, j]) > 1e-5f * Mathf.Max(1f, Mathf.Abs(mp[row, j])))
+                                        extRowFails++;
+
+                            Vector3 toLight = -input.lightDir;
+                            float top = float.MinValue;
+                            for (int i = 0; i < 8; i++)
+                                top = Mathf.Max(top, Vector3.Dot(toLight, new Vector3((i & 1) != 0 ? scene.max.x : scene.min.x,
+                                    (i & 2) != 0 ? scene.max.y : scene.min.y, (i & 4) != 0 ? scene.max.z : scene.min.z)));
+                            float gzp = Vector3.Dot(new Vector3(mp.m20, mp.m21, mp.m22), toLight);
+                            float gze = Vector3.Dot(new Vector3(me.m20, me.m21, me.m22), toLight);
+                            minDepthScale = Mathf.Min(minDepthScale, re.depthScale);
+                            if (rp.depthScale != 1f || !(re.depthScale > 0f && re.depthScale <= 1f)
+                                || !(Mathf.Abs(gze / gzp - re.depthScale) <= 1e-3f * re.depthScale))
+                                extScaleFails++;
+                            // Vertices of B, then points between them (inside B: it is convex).
+                            for (int bi = 0; bi < 2 * body.Count; bi++)
+                            {
+                                var p = bi < body.Count ? body[bi]
+                                    : Vector3.Lerp(body[bi - body.Count], body[(bi * 7 + 3) % body.Count], RExt(0.1f, 0.9f));
+                                float h = 0.98f * extInput.maxExtrusion;
+                                if (extInput.extrudeToCasters)
+                                    h = Mathf.Max(0f, Mathf.Min(h, 0.98f * (top - Vector3.Dot(toLight, p))));
+                                var q = p + toLight * h;
+                                var c = me * new Vector4(p.x, p.y, p.z, 1);
+                                var cq = me * new Vector4(q.x, q.y, q.z, 1);
+                                if (c.w <= 0 || cq.w <= 0 || Mathf.Abs(c.z) > c.w * 1.002f || Mathf.Abs(cq.z) > cq.w * 1.002f
+                                    || Mathf.Abs(cq.x) > cq.w * 1.002f || Mathf.Abs(cq.y) > cq.w * 1.002f)
+                                    extInsideFails++;
+                                // LiSPSMReceiver.hlsl: height = (stored depth * receiver w - receiver z) / (depth row . L).
+                                float recovered = (cq.z / cq.w * c.w - c.z) / gze;
+                                float err = Mathf.Abs(recovered - h) / Mathf.Max(1f, h);
+                                worstHeight = Mathf.Max(worstHeight, err);
+                                if (!(err < 2e-3f))
+                                    extHeightFails++;
+                            }
+                        }
+                    }
+
                     // Texel density gain near the camera along the warp axis, LiSPSM vs uniform.
                     var uniformInput = input;
                     uniformInput.mode = LiSPSMWarpMode.Uniform;
@@ -125,6 +195,14 @@ namespace LiSPSM.Editor
                 Check(nanFails == 0, falloff + ": non-finite matrix entries");
                 Check(gainSum / Math.Max(1, gainCount) > 1.5, falloff + ": no texel density gain near the camera");
                 Check(texelFails == 0, falloff + ": uniformTexel differs from the uniform map's texel");
+                sb.AppendLine(string.Format(ci,
+                    "[{0}] extrusion: valid={1} invalid={2} rowFails={3} insideFails={4} heightFails={5} worstHeight={6:E2} depthScaleFails={7} minDepthScale={8:F4}",
+                    falloff, extValid, extInvalid, extRowFails, extInsideFails, extHeightFails, worstHeight, extScaleFails, minDepthScale));
+                Check(extValid > 0 && extRowFails == 0, falloff + ": extrusion toward the light changes x, y or w");
+                Check(extInvalid == 0, falloff + ": extrusion toward the light makes a valid map invalid");
+                Check(extInsideFails == 0, falloff + ": extruded points outside the unit cube");
+                Check(extHeightFails == 0, falloff + ": height above a receiver not recovered from depth");
+                Check(extScaleFails == 0, falloff + ": depthScale differs from the ratio of the depth slopes");
             }
 
             // Reference case: light perpendicular to the view (gamma 90), near 0.3, far 50.
